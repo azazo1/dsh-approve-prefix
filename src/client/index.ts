@@ -3,7 +3,7 @@
  *
  * 本文件不能出现 import/export, 编译产物必须是可以直接加载的普通脚本; 平台模块 (React 与
  * 官方控件) 一律经 client factory 的 require 从 module loader 的表里取. 因此本文件自包含:
- * 命名空间与字段名与 `src/prefix/settings.ts` 是同一份契约, 改动时两边要一起改.
+ * 配置字段名与 Host 的 Config 保持一致.
  *
  * 表单骨架用官方 SettingsFormModel + SettingsForm (草稿, 已覆盖标记, 保存语义都与其它插件一致),
  * 行编辑器 (工具名 + 前缀两列, 可增删) 自绘并嵌在官方表单里. 会话 tab 的编辑停在草稿, 点应用才 PUT.
@@ -29,7 +29,7 @@ declare const __ModuleLoader__: { load(registration: { id: string, factory: (req
 const PLUGIN_ID = 'dsh-approve-prefix'
 /** locale 命名空间. */
 const LOCALE_NAMESPACE = 'dsh-approve-prefix'
-/** settings 字段名, 与 `src/prefix/settings.ts` 的 PERSISTENT_PREFIXES_FIELD 一致. */
+/** 配置页通过 ConfigForms 编辑 Host 的同名 Volatile 字段. */
 const PERSISTENT_PREFIXES_FIELD = 'persistentPrefixes'
 /** 注入样式时用的标记, 避免重复插入. */
 const CSS_ID = 'dsh-approve-prefix-settings'

@@ -1,15 +1,12 @@
 /**
  * 会话级管理面 (临时前缀表与 night 开关) 的认证 HTTP 路由.
  *
- * 路径挂在 `/api/plugins/dsh-approve-prefix/sessions/...`, 会抢在 connection 的 `/api`
- * 前缀之前命中, 所以认证由 handler 自己向 connection 要一次 `requestRejection`.
- * 认证服务缺席 fail-closed, 503, 不裸放行.
+ * WebServer 在分派前完成认证, 管理面只接受 owner 的请求.
  *
  * @module dsh-approve-prefix/session-api/routes
  */
 
 import type {
-  ConnectionServiceLike,
   HttpRequestLike,
   HttpResponseLike,
   WebServerLike,
@@ -66,36 +63,6 @@ export interface SessionPrefixRouteHost {
 export interface SessionPrefixRouteContext {
   effect<T>(callback: () => T): T
   webServer: WebServerLike
-  get(name: string): unknown
-}
-
-/**
- * 取当前请求的认证栅栏.
- *
- * 必须每次请求惰性读取: apply 可能早于 connection 服务 provide, 在挂载时取一次
- * 再缓存会永久拿到 undefined.
- */
-function connectionOf(ctx: SessionPrefixRouteContext): ConnectionServiceLike | undefined {
-  const value = ctx.get('connection')
-  if (typeof value !== 'object' || value === null) return undefined
-  const requestRejection = (value as ConnectionServiceLike).requestRejection
-  return typeof requestRejection === 'function' ? value as ConnectionServiceLike : undefined
-}
-
-/**
- * 过一遍 dsh 的 Host/Origin 栅栏与浏览器会话认证.
- * @returns true 表示请求已被拒绝 (响应已写好), 调用方直接返回.
- */
-function rejected(ctx: SessionPrefixRouteContext, req: HttpRequestLike, res: HttpResponseLike): boolean {
-  const connection = connectionOf(ctx)
-  if (connection === undefined) {
-    sendEmpty(res, 503)
-    return true
-  }
-  const rejection = connection.requestRejection(req)
-  if (rejection === undefined) return false
-  sendEmpty(res, rejection)
-  return true
 }
 
 /**
@@ -107,8 +74,9 @@ export function mountSessionPrefixRoutes(ctx: SessionPrefixRouteContext, host: S
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: SESSION_PREFIX_ROOT,
-    handler: (req, res) => {
-      if (rejected(ctx, req, res)) return
+    auth: 'required',
+    handler: (req, res, peer) => {
+      if (peer?.principal.kind !== 'owner') return sendEmpty(res, 403)
       return handle(req, res, host)
     },
   }))

@@ -2,15 +2,14 @@
  * dsh-approve-prefix: 在审批瀑布上按 "单命令前缀" 自动放行沙箱提权请求, 并提供会话级 night 模式.
  *
  * 插件做这些事:
- * 1. 在 `tools/pre-execute` 阶段记下每次工具调用的命令原文, 以 callId 为键;
+ * 1. 在 `tools/pre-execute` 记录在途调用, `tools/result` 按执行令牌释放;
  * 2. 以 `{ prepend: true }` 把应答器插到 `approval/request` 瀑布最前面, 命令命中放行前缀时
  *    返回 `allowed-once`; 前缀未命中且参数里有 `approved: true` 时返回 `rejected`;
  *    其余 `next()` 交回人工审批 (见 approval/answerer.ts);
- * 3. 在 `system-prompt/assemble` 给发给模型的工具 schema 副本补上 `approved`; 有 tools 服务时
- *    也给全局注册表打补丁, 但 bash 在 agent preset 上时全局 get 看不到, 不能只靠这一条;
+ * 3. 在 ToolStep 捕获前同步全局和各 agent 根注册表的 `approved` 声明;
  * 4. 有 systemPrompt 服务时, 注册一段系统提示词, 每次组装时列出当前放行前缀, 并简短说明
  *    `approved` 与前缀匹配条件; night 打开时另有一段说明夜里的行为规则;
- * 5. 有 webServer 与 connection 时挂认证 HTTP, 给会话视图 tab 管理当前会话的临时前缀与 night 开关;
+ * 5. 有 webServer 时挂仅限 owner 的 HTTP 路由, 给会话视图 tab 管理当前会话的临时前缀与 night 开关;
  * 6. 有 commands 服务时注册 `/night` 命令, 与对话视图 tab 写同一份会话状态;
  * 7. 前缀或 night 实际变更后, 向受影响的已加载 agent 注入完整审批状态快照, 不唤醒空闲会话.
  *

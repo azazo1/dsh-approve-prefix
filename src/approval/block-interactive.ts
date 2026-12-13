@@ -30,22 +30,23 @@ export interface InteractiveToolGuardDeps {
  * 把 night 的交互工具拦截接到 `tools/pre-execute` 上.
  *
  * 命中时不调 `next()`, 整条瀑布就此结束, 命令记录之类的下游监听器不会跑, 工具体也不会执行.
- * 优先级由注册顺序保证: 本插件先注册命令记录, 再注册这个拦截器, 所以拦截先跑.
+ * 使用 prepend, 避免在 Night 模式下先触发下游的交互式策略.
  * @param ctx - dsh 的 Cordis Context.
  * @param deps - 拦截器需要的宿主状态.
- * @returns 取消拦截的函数.
  */
 export function installInteractiveToolGuard(
   ctx: PluginContext,
   deps: InteractiveToolGuardDeps,
-): () => void {
-  return ctx.on('tools/pre-execute', async (execution: ToolExecutionLike, next: () => Promise<unknown>) => {
-    if (!isNightBlocked(execution.name, deps.blocked, deps.exempt)) return next()
-    const agent = (execution as { readonly agent?: unknown }).agent
-    if (!deps.states.isOn(sessionKeyOf(agent))) return next()
-    return {
-      kind: 'deny',
-      reason: `Rejected automatically by dsh-approve-prefix: tool "${execution.name}" requires user interaction. ${NIGHT_REJECTION_GUIDANCE} This is not a human rejection.`,
-    }
-  }) as unknown as () => void
+): void {
+  const check = (execution: ToolExecutionLike): string | undefined => {
+    if (!isNightBlocked(execution.name, deps.blocked, deps.exempt)) return
+    if (!deps.states.isOn(sessionKeyOf(execution.agent))) return
+    return `Rejected automatically by dsh-approve-prefix: tool "${execution.name}" requires user interaction. ${NIGHT_REJECTION_GUIDANCE} This is not a human rejection.`
+  }
+  ctx.on('tools/pre-execute', async (execution, next) => {
+    const reason = check(execution)
+    return reason === undefined ? next() : { kind: 'deny', reason }
+  }, { prepend: true })
+  // 审批期间可切换 Night, 而其它前置策略也可能直接返回 allow.
+  ctx.inject(['tools'], scope => { scope.tools?.guard(check) })
 }

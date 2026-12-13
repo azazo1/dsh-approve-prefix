@@ -24,9 +24,8 @@ export interface InteractiveToolGuardDeps {
  * 把 night 的交互工具拦截接到 `tools/pre-execute` 上.
  *
  * 命中时不调 `next()`, 整条瀑布就此结束, 命令记录之类的下游监听器不会跑, 工具体也不会执行.
- * 优先级由注册顺序保证: 本插件先注册命令记录, 再注册这个拦截器, 所以拦截先跑.
+ * 使用 prepend, 避免在 Night 模式下先触发下游的交互式策略.
  * @param ctx - dsh 的 Cordis Context.
  * @param deps - 拦截器需要的宿主状态.
- * @returns 取消拦截的函数.
  */
-export declare function installInteractiveToolGuard(ctx: PluginContext, deps: InteractiveToolGuardDeps): () => void;
+export declare function installInteractiveToolGuard(ctx: PluginContext, deps: InteractiveToolGuardDeps): void;

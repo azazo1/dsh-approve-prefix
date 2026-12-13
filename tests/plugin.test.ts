@@ -16,7 +16,6 @@ import type {
   HttpRequestLike,
   HttpResponseLike,
   InjectedContext,
-  PromptAssemblyLike,
   PromptSectionLike,
   ToolDefinitionLike,
   ToolExecutionLike,
@@ -79,10 +78,8 @@ interface FakeHost {
   postExecute(request: ApprovalRequestLike, result: ToolResultLike, nextDecision?: PostToolDecisionLike): Promise<PostToolDecisionLike>
   /** 走一次已注册的 HTTP 路由. */
   request(method: string, url: string, init?: { body?: unknown; headers?: Record<string, string> }): Promise<HttpResult>
-  /** 之后的请求按这个结果拒绝; undefined 表示过关. */
-  setRejection(value: 401 | 403 | undefined): void
-  /** 之后的请求拿不到 connection 服务. */
-  setConnectionPresent(value: boolean): void
+  /** 模拟 WebServer 向 handler 传入的身份. */
+  setPrincipal(kind: string | undefined): void
   /** 插件写下的日志. */
   logs: string[]
   /** 当前某工具的 parameters, 用于看 schema 补丁. */
@@ -95,8 +92,8 @@ interface FakeHost {
   setAgentTool(agent: object, name: string, parameters: Record<string, unknown>): void
   /** 取某个 agent 平面上某工具的 parameters. */
   agentToolParameters(agent: object, name: string): unknown
-  /** 走一次 system-prompt/assemble, 看发给模型的 schema 补丁. */
-  assemble(assembly: PromptAssemblyLike): Promise<PromptAssemblyLike>
+  finish(): void
+  disposeAgent(agent: object): void
   /** 插件注册的系统提示词段. */
   sections: PromptSectionLike[]
   /** 插件注册的斜杠命令, 按名取. */
@@ -118,8 +115,8 @@ interface FakeHost {
 interface CreateHostOptions {
   agents?: boolean
   webServer?: boolean
-  connection?: boolean
   commands?: boolean
+  registryReady?: boolean
 }
 
 /** 用最小结构实现 Context, 记录监听器与路由, 并在测试里手动触发. */
@@ -135,11 +132,9 @@ function createHost(
   const agentCreatedListeners: Array<(payload: { agent: object }) => void> = []
   /** agent 平面上的工具: scope -> 工具名 -> 定义. */
   const agentTools = new Map<object, Map<string, ToolDefinitionLike>>()
-  const assembleListeners: Array<(
-    assembly: PromptAssemblyLike,
-    context: { agent?: unknown; scope?: unknown },
-    next: () => Promise<PromptAssemblyLike>,
-  ) => Promise<PromptAssemblyLike>> = []
+  const resultListeners: Array<(execution: ToolExecutionLike) => void> = []
+  const disposedListeners: Array<(payload: { agent: object }) => void> = []
+  let latest: ToolExecutionLike
   const routes: WebServerRouteLike[] = []
   const logs: string[] = []
   const prepended: boolean[] = []
@@ -153,8 +148,7 @@ function createHost(
   }]))
   const volatileListeners: Array<(paths: readonly (readonly string[])[]) => void> = []
   const commands = new Map<string, CommandDefinitionLike>()
-  let rejection: 401 | 403 | undefined
-  let connectionPresent = options.connection !== false
+  let principal: string | undefined = 'owner'
   const webEnabled = options.webServer !== false
   const commandsEnabled = options.commands !== false
   const sections: PromptSectionLike[] = []
@@ -163,16 +157,9 @@ function createHost(
     ['pwsh', { parameters: { type: 'object', properties: { command: { type: 'string' }, description: { type: 'string' } }, required: ['command', 'description'] } }],
   ])
 
-  const connectionHandle = {
-    requestRejection(): 401 | 403 | undefined {
-      return rejection
-    },
-  }
-
   /* 自引用: inject 回调把同一个假 Context 交给插件, 于是回调里能读到已就绪的服务属性. */
   const ctx: InjectedContext = {
     get(name: string): unknown {
-      if (name === 'connection') return connectionPresent ? connectionHandle : undefined
       if (name === 'tools') return ctx.tools
       if (name === 'commands') return ctx.commands
       return undefined
@@ -182,9 +169,11 @@ function createHost(
       list: () => [...liveAgents.values()],
     },
     tools: {
+      guard() { return () => {} },
       get(name: string, scope?: unknown): ToolDefinitionLike | undefined {
+        if (options.registryReady === false) throw Object.assign(new Error(), { code: 'TOOL_REGISTRY_UNAVAILABLE' })
         if (scope !== undefined && typeof scope === 'object' && scope !== null) {
-          return agentTools.get(scope)?.get(name)
+          return agentTools.get(scope)?.get(name) ?? toolRegistry.get(name)
         }
         return toolRegistry.get(name)
       },
@@ -214,11 +203,15 @@ function createHost(
     on(event: string, listener: unknown, options?: { prepend?: boolean }): unknown {
       /* 与 cordis 一致: 先注册的先跑, 于是插件内部的注册次序就是优先级. */
       if (event === 'loader/volatile-update') volatileListeners.push(listener as never)
-      if (event === 'tools/pre-execute') preExecuteListeners.push(listener as never)
+      if (event === 'tools/pre-execute') {
+        if (options?.prepend) preExecuteListeners.unshift(listener as never)
+        else preExecuteListeners.push(listener as never)
+      }
+      if (event === 'tools/result') resultListeners.push(listener as never)
       if (event === 'tools/post-execute') postExecuteListeners.push(listener as never)
       if (event === 'tools/change') changeListeners.push(listener as () => void)
       if (event === 'agent/created') agentCreatedListeners.push(listener as never)
-      if (event === 'system-prompt/assemble') assembleListeners.push(listener as never)
+      if (event === 'agent/disposed') disposedListeners.push(listener as never)
       if (event === 'approval/request') {
         approvalListeners.push(listener as never)
         prepended.push(options?.prepend === true)
@@ -229,7 +222,6 @@ function createHost(
       const ready = dependencies.every((dep) => {
         if (dep === 'agents') return options.agents !== false
         if (dep === 'webServer') return webEnabled
-        if (dep === 'connection') return connectionPresent
         if (dep === 'commands') return commandsEnabled
         return true
       })
@@ -292,14 +284,11 @@ function createHost(
     agentToolParameters(agent, name) {
       return agentTools.get(agent)?.get(name)?.parameters
     },
-    async assemble(assembly) {
-      let index = 0
-      const next = async (): Promise<PromptAssemblyLike> => {
-        const listener = assembleListeners[index]
-        index += 1
-        return listener === undefined ? assembly : listener(assembly, {}, next)
-      }
-      return next()
+    finish() {
+      for (const listener of resultListeners) listener(latest)
+    },
+    disposeAgent(agent) {
+      for (const listener of disposedListeners) listener({ agent })
     },
     async preExecute(execution) {
       const argumentsValue: Record<string, unknown> = { command: execution.command, description: 'test call' }
@@ -308,8 +297,10 @@ function createHost(
         name: execution.name ?? 'bash',
         callId: execution.callId,
         arguments: argumentsValue,
-        agent: agentOf(execution.sessionKey ?? FIRST_SESSION, followups),
+        token: Symbol(), signal: new AbortController().signal,
+        agent: liveAgents.get(execution.sessionKey ?? FIRST_SESSION),
       }
+      latest = value
       /* 与 cordis 的 waterfall 一致: 先注册的监听器先跑, 不调用 next() 就结束整条链. */
       let index = 0
       const next = async (): Promise<unknown> => {
@@ -320,6 +311,8 @@ function createHost(
       return next()
     },
     async approve(request, humanOutcome = HUMAN_REJECT) {
+      const id = (request.agent as AgentLike | undefined)?.session?.id
+      if (id !== undefined) request = { ...request, agent: liveAgents.get(id) }
       let index = 0
       const next = async (): Promise<ApprovalOutcome> => {
         index += 1
@@ -332,17 +325,20 @@ function createHost(
     },
     async postExecute(request, result, nextDecision = { kind: 'accept' }) {
       const execution: ToolExecutionLike = {
+        token: latest?.token ?? Symbol(), signal: new AbortController().signal,
         name: request.toolName,
         callId: request.callId ?? '',
         arguments: {},
-        agent: request.agent,
+        agent: liveAgents.get((request.agent as AgentLike | undefined)?.session?.id ?? ''),
       }
       let index = 0
       const next = async (): Promise<PostToolDecisionLike> => {
         const listener = postExecuteListeners[index++]
         return listener === undefined ? nextDecision : listener(execution, result, next)
       }
-      return next()
+      const resultDecision = await next()
+      for (const listener of resultListeners) listener(execution)
+      return resultDecision
     },
     async request(method, url, init) {
       const pathname = url.split('?')[0] ?? url
@@ -369,14 +365,11 @@ function createHost(
           state.body = chunk ?? ''
         },
       }
-      await route.handler(req, res)
+      await route.handler(req, res, principal === undefined ? undefined : { principal: { kind: principal } })
       return state
     },
-    setRejection(value) {
-      rejection = value
-    },
-    setConnectionPresent(value) {
-      connectionPresent = value
+    setPrincipal(kind) {
+      principal = kind
     },
   }
 }
@@ -487,7 +480,7 @@ describe('静态前缀判定', () => {
   test('onlyEscalations 为 false 时也应答普通审批', async () => {
     const host = createHost({ ...MATCH_PREFIXES, onlyEscalations: false })
     await host.preExecute({ callId: 'call-1', command: 'gh api user' })
-    expect(await host.approve({ toolName: 'bash', callId: 'call-1', reason: 'a policy plugin asks' })).toBe(HUMAN_ALLOW)
+    expect(await host.approve({ ...escalation('call-1'), reason: 'a policy plugin asks' })).toBe(HUMAN_ALLOW)
   })
 
   test('自定义前缀与额外拒绝字符生效', async () => {
@@ -586,33 +579,54 @@ describe('模型自报 approved: true', () => {
     expect(parameters.properties.approved.type).toBe('boolean')
   })
 
-  test('assemble 给发给模型的 schema 副本补 approved, 不改其它工具', async () => {
-    const host = createHost({ tools: ['bash'] })
-    const bashParameters = { type: 'object', properties: { command: { type: 'string' } } }
-    const otherParameters = { type: 'object', properties: { path: { type: 'string' } } }
-    const assembled = await host.assemble({
-      tools: [
-        { name: 'bash', parameters: bashParameters },
-        { name: 'read', parameters: otherParameters },
-      ],
-    })
-    expect((assembled.tools[0]?.parameters as { properties: { approved: { type: string } } }).properties.approved.type).toBe('boolean')
-    expect((assembled.tools[1]?.parameters as { properties: { approved?: unknown } }).properties.approved).toBeUndefined()
+  test('根注册表延迟就绪或卸载时不打断注册, 就绪后补上会话工具的字段', () => {
+    const options = { registryReady: false }
+    const host = createHost({}, { persistentPrefixes: [] }, options)
+    const agent = { session: { id: FIRST_SESSION } }
+    const scoped = { type: 'object', properties: {} }
+    host.setAgentTool(agent, 'bash', scoped)
+    host.createAgent(agent)
+    expect(scoped.properties).not.toHaveProperty('approved')
+    options.registryReady = true
+    host.replaceTool('bash', { type: 'object', properties: {} })
+    expect(scoped.properties).toHaveProperty('approved.type', 'boolean')
+    options.registryReady = false
+    expect(() => host.replaceTool('bash', {})).not.toThrow()
   })
 
-  test('assemble 也能补上全局注册表里没有的 bash (agent 平面)', async () => {
-    const host = createHost({ tools: ['bash'] })
-    host.replaceTool('bash', { type: 'object', properties: { command: { type: 'string' } } })
-    const clone = { type: 'object', properties: { command: { type: 'string' } } }
-    const assembled = await host.assemble({ tools: [{ name: 'bash', parameters: clone }] })
-    expect((assembled.tools[0]?.parameters as { properties: { approved: { type: string } } }).properties.approved.type).toBe('boolean')
+  test('相同 callId 不跨 agent 或工具串用, 已结束的命令不再参与审批', async () => {
+    const host = createHost(MATCH_PREFIXES)
+    await host.preExecute({ callId: 'same', command: 'gh api user' })
+    await host.preExecute({ callId: 'same', command: 'git status', sessionKey: SECOND_SESSION })
+    expect(await host.approve(escalation('same', 'danger-full-access', SECOND_SESSION))).toBe(HUMAN_REJECT)
+    expect(await host.approve({ ...escalation('same'), toolName: 'pwsh' })).toBe(HUMAN_REJECT)
+    expect(await host.approve(escalation('same'))).toBe(HUMAN_ALLOW)
+    await host.preExecute({ callId: 'done', command: 'gh api user' })
+    host.finish()
+    expect(await host.approve(escalation('done'))).toBe(HUMAN_REJECT)
   })
 
-  test('dsh 0.2.2 起装配对象没有 tools: 不抛错, 原样返回', async () => {
+  test('同一 agent 上并发重号的调用无法消歧, 不自动放行', async () => {
+    const host = createHost(MATCH_PREFIXES)
+    await host.preExecute({ callId: 'same', command: 'git status' })
+    await host.preExecute({ callId: 'same', command: 'gh api user' })
+    expect(await host.approve(escalation('same'))).toBe(HUMAN_REJECT)
+    host.finish()
+    expect(await host.approve(escalation('same'))).toBe(HUMAN_REJECT)
+  })
+
+  test('最后一个共享定义的 agent 释放后撤回字段', () => {
     const host = createHost({ tools: ['bash'] })
-    const presentation = { sections: [], contexts: [], variables: {} } as unknown as PromptAssemblyLike
-    const assembled = await host.assemble(presentation)
-    expect(assembled).toBe(presentation)
+    const parameters = { type: 'object', properties: {} }
+    const a = {}, b = {}
+    for (const agent of [a, b]) {
+      host.setAgentTool(agent, 'bash', parameters)
+      host.createAgent(agent)
+    }
+    host.disposeAgent(a)
+    expect(parameters.properties).toHaveProperty('approved')
+    host.disposeAgent(b)
+    expect(parameters.properties).not.toHaveProperty('approved')
   })
 
   test('agent/created 时给 agent 平面的活定义补 approved (0.2.2 首轮就能看到)', () => {
@@ -723,7 +737,7 @@ describe('持久前缀 (来自 settings)', () => {
     const host = createHost({ prefixes: [] }, store)
     await host.preExecute({ callId: 'call-1', command: 'gh api user' })
     expect(await host.approve(escalation('call-1', 'danger-full-access', FIRST_SESSION))).toBe(HUMAN_ALLOW)
-    await host.preExecute({ callId: 'call-2', command: 'gh api repos' })
+    await host.preExecute({ callId: 'call-2', command: 'gh api repos', sessionKey: SECOND_SESSION })
     expect(await host.approve(escalation('call-2', 'danger-full-access', SECOND_SESSION))).toBe(HUMAN_ALLOW)
   })
 
@@ -754,7 +768,7 @@ describe('会话级临时前缀', () => {
     expect(store.persistentPrefixes).toEqual([])
     await host.preExecute({ callId: 'call-1', command: 'gh api user' })
     expect(await host.approve(escalation('call-1', 'danger-full-access', FIRST_SESSION))).toBe(HUMAN_ALLOW)
-    await host.preExecute({ callId: 'call-2', command: 'gh api user' })
+    await host.preExecute({ callId: 'call-2', command: 'gh api user', sessionKey: SECOND_SESSION })
     expect(await host.approve(escalation('call-2', 'danger-full-access', SECOND_SESSION))).toBe(HUMAN_REJECT)
   })
 
@@ -788,7 +802,7 @@ describe('会话级临时前缀', () => {
     expect((await host.request('PUT', prefixesPath(FIRST_SESSION), { body: { entries: [] } })).status).toBe(200)
     await host.preExecute({ callId: 'call-1', command: 'npm run build' })
     expect(await host.approve(escalation('call-1', 'danger-full-access', FIRST_SESSION))).toBe(HUMAN_REJECT)
-    await host.preExecute({ callId: 'call-2', command: 'npm run build' })
+    await host.preExecute({ callId: 'call-2', command: 'npm run build', sessionKey: SECOND_SESSION })
     expect(await host.approve(escalation('call-2', 'danger-full-access', SECOND_SESSION))).toBe(HUMAN_ALLOW)
   })
 
@@ -848,7 +862,7 @@ describe('前缀变更上下文', () => {
     expect((await host.request('PUT', prefixesPath(FIRST_SESSION), {
       body: { entries: [{ tool: 'bash', prefix: 'gh api | bash' }] },
     })).status).toBe(400)
-    host.setRejection(403)
+    host.setPrincipal('guest')
     expect((await host.request('PUT', prefixesPath(FIRST_SESSION), { body: { entries: [] } })).status).toBe(403)
     expect(host.updates.get(FIRST_SESSION)).toHaveLength(1)
   })
@@ -894,9 +908,9 @@ describe('前缀变更上下文', () => {
     ]) {
       expect((await host.request('PUT', statePath(FIRST_SESSION), { body })).status).toBe(400)
     }
-    host.setRejection(403)
+    host.setPrincipal('guest')
     expect((await host.request('PUT', statePath(FIRST_SESSION), { body: { entries: [], night: false } })).status).toBe(403)
-    host.setRejection(undefined)
+    host.setPrincipal('owner')
     expect(payloadOf(await host.request('GET', statePath(FIRST_SESSION))).entries).toEqual(entries)
     expect(nightPayloadOf(await host.request('GET', statePath(FIRST_SESSION))).night).toBe(true)
     expect(host.updates.get(FIRST_SESSION)).toHaveLength(1)
@@ -1077,16 +1091,16 @@ describe('night 开关', () => {
     expect(customPayload.exemptTools).toEqual(['b'])
   })
 
-  test('只接受布尔值, 鉴权与 connection 缺席都 fail-closed', async () => {
+  test('只接受布尔值, 身份缺席或非 owner 时拒绝读写', async () => {
     const host = createHost()
     expect((await host.request('PUT', nightPath(FIRST_SESSION), { body: { night: 'on' } })).status).toBe(400)
     expect((await host.request('PUT', nightPath(FIRST_SESSION), { body: {} })).status).toBe(400)
-    host.setRejection(401)
-    expect((await host.request('PUT', nightPath(FIRST_SESSION), { body: { night: true } })).status).toBe(401)
-    host.setRejection(undefined)
+    host.setPrincipal('guest')
+    expect((await host.request('PUT', nightPath(FIRST_SESSION), { body: { night: true } })).status).toBe(403)
+    host.setPrincipal('owner')
     expect(nightPayloadOf(await host.request('GET', nightPath(FIRST_SESSION))).night).toBe(false)
-    host.setConnectionPresent(false)
-    expect((await host.request('GET', nightPath(FIRST_SESSION))).status).toBe(503)
+    host.setPrincipal(undefined)
+    expect((await host.request('GET', nightPath(FIRST_SESSION))).status).toBe(403)
   })
 
   test('陌生的会话资源路径是 404', async () => {
@@ -1233,7 +1247,7 @@ describe('night 期间的提权审批', () => {
     await host.request('PUT', nightPath(FIRST_SESSION), { body: { night: true } })
     await host.preExecute({ callId: 'call-1', command: 'rm -rf /' })
     expect(await host.approve(escalation('call-1', 'danger-full-access', FIRST_SESSION), HUMAN_ALLOW)).toBe('rejected')
-    await host.preExecute({ callId: 'call-2', command: 'rm -rf /' })
+    await host.preExecute({ callId: 'call-2', command: 'rm -rf /', sessionKey: SECOND_SESSION })
     expect(await host.approve(escalation('call-2', 'danger-full-access', SECOND_SESSION), HUMAN_ALLOW)).toBe(HUMAN_ALLOW)
   })
 
@@ -1307,20 +1321,20 @@ describe('night 期间的提权审批', () => {
 describe('会话临时前缀 HTTP', () => {
   test('鉴权拒绝时不改表', async () => {
     const host = createHost({ prefixes: [] })
-    host.setRejection(401)
+    host.setPrincipal(undefined)
     const denied = await host.request('PUT', prefixesPath(FIRST_SESSION), { body: { entries: [{ tool: 'bash', prefix: 'gh api' }] } })
-    expect(denied.status).toBe(401)
-    host.setRejection(undefined)
+    expect(denied.status).toBe(403)
+    host.setPrincipal('owner')
     const listed = await host.request('GET', prefixesPath(FIRST_SESSION))
     expect(listed.status).toBe(200)
     expect(payloadOf(listed).entries).toEqual([])
   })
 
-  test('connection 缺席 fail-closed 为 503', async () => {
+  test('非 owner 不可读取前缀表', async () => {
     const host = createHost({ prefixes: [] })
-    host.setConnectionPresent(false)
+    host.setPrincipal('guest')
     const result = await host.request('GET', prefixesPath(FIRST_SESSION))
-    expect(result.status).toBe(503)
+    expect(result.status).toBe(403)
   })
 
   test('GET 与 PUT 读写同一会话, 跨会话互不可见', async () => {

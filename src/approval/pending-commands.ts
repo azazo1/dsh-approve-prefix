@@ -1,17 +1,13 @@
 /**
- * callId 到命令文本的短期映射.
- *
- * 提权审批请求只带 toolName 与 reason, 命令原文必须在 tools/pre-execute 阶段记下,
- * 到审批阶段按 callId 取回. 映射有容量上限, 超限时淘汰最旧的一条, 避免长会话里无界增长;
- * 每条记录只消费一次, 同一个 callId 的第二次审批拿不到命令, 于是转人工.
- *
- * 同时记下模型有没有在参数里写 `approved: true` (严格布尔), 供前缀未命中时决定
- * 是转人工还是直接拒绝.
+ * DSH 的审批事件没有执行令牌. 只让同一个 agent 上同名工具的唯一在途调用参与判定,
+ * 并在 tools/result 按宿主令牌释放, 包括未发起审批和未进入工具执行体的调用.
  *
  * @module dsh-approve-prefix/approval/pending-commands
  */
 
-/** 一次待审批工具调用记下的内容. */
+import type { ApprovalRequestLike, PluginContext, ToolExecutionLike } from '../host-types.js'
+import { sessionKeyOf } from '../prefix/session-key.js'
+
 export interface PendingCall {
   /** 命令原文. */
   readonly command: string
@@ -19,44 +15,78 @@ export interface PendingCall {
   readonly selfApproved: boolean
 }
 
-/** 有界的一次性命令记录表. */
+interface Entry {
+  tokens: Set<symbol>
+  signal: ToolExecutionLike['signal']
+  call: PendingCall | undefined
+}
+
 export class PendingCommands {
-  readonly #entries = new Map<string, PendingCall>()
-  readonly #capacity: number
+  readonly #agents = new WeakMap<object, Map<string, Entry>>()
+  readonly #retained = new Set<Entry>()
 
-  /**
-   * @param capacity - 最多同时保留多少条记录.
-   */
-  constructor(capacity: number) {
-    this.#capacity = capacity
+  constructor(private readonly capacity: number) {}
+
+  install(ctx: PluginContext, tools: readonly string[]): void {
+    ctx.on('tools/pre-execute', async (execution, next) => {
+      if (tools.includes(execution.name)) this.record(execution)
+      return next()
+    })
+    ctx.on('tools/result', ({ agent, name, callId, token }) => {
+      if (typeof agent !== 'object' || agent === null) return
+      const calls = this.#agents.get(agent)
+      const key = JSON.stringify([name, callId])
+      const entry = calls?.get(key)
+      if (!entry?.tokens.delete(token) || entry.tokens.size !== 0) return
+      this.#retained.delete(entry)
+      calls?.delete(key)
+    })
+    ctx.on('agent/disposed', ({ agent }) => {
+      for (const entry of this.#agents.get(agent)?.values() ?? []) this.#retained.delete(entry)
+      this.#agents.delete(agent)
+    })
   }
 
-  /** 当前保留的记录条数. */
-  get size(): number {
-    return this.#entries.size
-  }
-
-  /**
-   * 记录一次工具调用.
-   * @param callId - 工具调用 id.
-   * @param call - 命令原文与是否自报 approved.
-   */
-  remember(callId: string, call: PendingCall): void {
-    if (!this.#entries.has(callId) && this.#entries.size >= this.#capacity) {
-      const oldest = this.#entries.keys().next()
-      if (!oldest.done) this.#entries.delete(oldest.value)
+  private record(execution: ToolExecutionLike): void {
+    const { agent, name, callId, token, arguments: args } = execution
+    if (!callId || typeof agent !== 'object' || agent === null || sessionKeyOf(agent) === undefined) return
+    let calls = this.#agents.get(agent)
+    if (!calls) this.#agents.set(agent, calls = new Map())
+    const key = JSON.stringify([name, callId])
+    const existing = calls.get(key)
+    // 同一身份下的并发重号无法从审批载荷消歧, 两次都不能自动放行.
+    if (existing) {
+      existing.tokens.add(token)
+      existing.call = undefined
+      this.#retained.delete(existing)
+      return
     }
-    this.#entries.set(callId, call)
+    const data = typeof args === 'object' && args !== null ? args as Record<string, unknown> : undefined
+    const command = data?.['command']
+    const call = execution.host === undefined && typeof command === 'string'
+      ? { command, selfApproved: data?.['approved'] === true }
+      : undefined
+    const entry = { tokens: new Set([token]), signal: execution.signal, call }
+    calls.set(key, entry)
+    if (!call) return
+    if (this.#retained.size >= this.capacity) {
+      const oldest = this.#retained.values().next().value
+      if (oldest) {
+        oldest.call = undefined
+        this.#retained.delete(oldest)
+      }
+    }
+    this.#retained.add(entry)
   }
 
-  /**
-   * 取回并移除一次工具调用.
-   * @param callId - 工具调用 id.
-   * @returns 记下的内容, 没有记录时返回 undefined.
-   */
-  consume(callId: string): PendingCall | undefined {
-    const call = this.#entries.get(callId)
-    if (call !== undefined) this.#entries.delete(callId)
-    return call
+  consume(request: ApprovalRequestLike): PendingCall | undefined {
+    const { agent, toolName, callId } = request
+    if (typeof agent !== 'object' || agent === null || !callId) return
+    const entry = this.#agents.get(agent)?.get(JSON.stringify([toolName, callId]))
+    if (!entry) return
+    const call = entry.call
+    entry.call = undefined
+    this.#retained.delete(entry)
+    return entry.signal.aborted ? undefined : call
   }
 }

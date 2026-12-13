@@ -44,6 +44,7 @@
     "access": "public"
   },
   "engines": {
+    "dsh": "^0.3.0-rc.1",
     "node": ">=20.11"
   },
   "packageManager": "pnpm@12.3.4",
@@ -56,16 +57,17 @@
     "check": "pnpm run typecheck && pnpm run build && pnpm run test"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.18.4",
+    "@deepseek-ai/schemastery": "~3.20.0",
     "unbash": "4.0.11"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.0-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-client-ui-primitives": "^0.3.0-rc.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.4",
-    "@deepseek-ai/cordis-plugin-loader": "~1.0.5",
-    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.0-rc.1 <0.3.0",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-loader": "~1.2.0",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
     "typescript": "^5.9.0"
   },
   "dsh": {

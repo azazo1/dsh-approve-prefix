@@ -30,6 +30,7 @@ export interface ApprovalRequestLike {
   readonly callId?: string
   /** 审批方给出的可读理由, 提权请求里形如 `escalate sandbox to <mode>: <理由>`. */
   readonly reason?: string
+  readonly signal?: { readonly aborted: boolean }
   /** 发起审批的 agent, 用于定位这次请求属于哪个会话. */
   readonly agent?: unknown
 }
@@ -47,6 +48,9 @@ export interface AgentCreatedLike {
 
 /** `tools/pre-execute` 的第一个参数, 只取本插件需要的字段. */
 export interface ToolExecutionLike {
+  readonly token: symbol
+  readonly signal: { readonly aborted: boolean }
+  readonly host?: object
   /** 工具名. */
   readonly name: string
   /** 工具调用 id. */
@@ -76,18 +80,6 @@ export interface PluginLogger {
   debug?(message: string): void
 }
 
-/** settings scope 中本插件用到的方法 (Host 半边只读). */
-export interface SettingsScopeLike {
-  /** 读取当前生效的段落值. */
-  get(): unknown
-}
-
-/** settings 服务中本插件用到的方法. */
-export interface SettingsServiceLike {
-  /** 注册命名空间, 拿到 owner scope. */
-  register(namespace: string, schema: unknown, options?: object): SettingsScopeLike
-}
-
 /**
  * webServer 收到的请求面.
  *
@@ -110,22 +102,13 @@ export interface HttpResponseLike {
 export interface WebServerRouteLike {
   readonly kind: 'exact' | 'prefix'
   readonly path: string
-  handler(req: HttpRequestLike, res: HttpResponseLike): void | Promise<void>
+  readonly auth: 'required'
+  handler(req: HttpRequestLike, res: HttpResponseLike, peer?: { readonly principal: { readonly kind: string } }): void | Promise<void>
 }
 
 /** webServer 服务中本插件用到的方法. */
 export interface WebServerLike {
   register(route: WebServerRouteLike): unknown
-}
-
-/**
- * connection 服务中本插件用到的方法.
- *
- * `requestRejection` 走同一套 cookie 与 Host/Origin 栅栏; 返回 401 / 403 表示拒绝,
- * undefined 表示过关.
- */
-export interface ConnectionServiceLike {
-  requestRejection(request: { headers: unknown }): 401 | 403 | undefined
 }
 
 /** 工具注册表里本插件要改的那一小段: 活的 parameters JSON Schema. */
@@ -142,6 +125,7 @@ export interface ToolsServiceLike {
    * @param scope - 可选的 agent / scope; 省略时只看全局层. bash 在 agent preset 上注册, 必须带上才能拿到.
    */
   get(name: string, scope?: unknown): ToolDefinitionLike | undefined
+  guard(check: (execution: ToolExecutionLike) => string | undefined): () => void
 }
 
 /**
@@ -193,19 +177,6 @@ export interface CommandsServiceLike {
 export interface AssembleContextLike {
   readonly agent?: unknown
   readonly scope?: unknown
-}
-
-/**
- * `system-prompt/assemble` 瀑布的载荷.
- *
- * dsh 0.2.1 及更早对应 `PromptAssembly`, 带 `tools` (已是 structuredClone 过的副本,
- * 就地补 `approved` 只影响这一次发给模型的 schema).
- * dsh 0.2.2-rc.1 起瀑布对象是 `PromptPresentation`, 只有 sections / contexts / variables,
- * 没有 `tools`; 这里必须按可选字段处理, 不能假设它存在.
- */
-export interface PromptAssemblyLike {
-  /** 0.2.1 及更早: 本次下发的工具 schema 副本; 0.2.2-rc.1 起不存在. */
-  readonly tools?: unknown
 }
 
 /** 注册到 `ctx.systemPrompt` 的一段提示词. */
@@ -260,7 +231,9 @@ export interface PluginContext {
   on(
     event: 'tools/pre-execute',
     listener: (execution: ToolExecutionLike, next: () => Promise<unknown>) => Promise<unknown>,
+    options?: { prepend: boolean },
   ): unknown
+  on(event: 'tools/result', listener: (execution: ToolExecutionLike) => void): unknown
   /** 在工具结果提交前, 通过宿主 post-execute 接缝对齐拒绝提示. */
   on(
     event: 'tools/post-execute',
@@ -279,19 +252,7 @@ export interface PluginContext {
    * 在这里改活定义, 模型在首轮就能看到 `approved` 字段.
    */
   on(event: 'agent/created', listener: (payload: AgentCreatedLike) => void): unknown
-  /**
-   * 系统提示词组装瀑布: 0.2.1 及更早在下发的 schema 副本上补 `approved`;
-   * 0.2.2-rc.1 起载荷没有 `tools`, 这里只顺带记下 scope, 真正补丁由
-   * `agent/created` / `tools/change` 时改活定义完成.
-   */
-  on(
-    event: 'system-prompt/assemble',
-    listener: (
-      assembly: PromptAssemblyLike,
-      context: AssembleContextLike,
-      next: () => Promise<PromptAssemblyLike>,
-    ) => Promise<PromptAssemblyLike>,
-  ): unknown
+  on(event: 'agent/disposed', listener: (payload: { agent: object }) => void): unknown
   /** 等可选服务就绪后再执行回调, 不把该服务变成插件的硬依赖. */
   inject(dependencies: readonly string[], callback: (context: InjectedContext) => void): unknown
   /** 把注册动作登记为 effect, 插件卸载时自动清理. */
@@ -304,9 +265,7 @@ export interface PluginContext {
 /** inject 回调里可见的服务: 只有写进 dependencies 的服务才会就绪. */
 export interface InjectedContext extends PluginContext {
   readonly agents?: AgentsServiceLike
-  readonly settings?: SettingsServiceLike
   readonly webServer?: WebServerLike
-  readonly connection?: ConnectionServiceLike
   readonly tools?: ToolsServiceLike
   readonly systemPrompt?: SystemPromptLike
   readonly commands?: CommandsServiceLike

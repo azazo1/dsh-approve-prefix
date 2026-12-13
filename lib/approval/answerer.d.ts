@@ -4,7 +4,7 @@
  * 判定条件按固定顺序排在一处, 便于逐条核对 (全部满足才放行):
  * 1. 请求来自 `tools` 里配置的工具;
  * 2. 要么请求确实是沙箱提权且目标档位在 `allowedEscalationModes` 内, 要么 `onlyEscalations` 为 false;
- * 3. 命令能按 callId 取回 (记录只消费一次);
+ * 3. 同一 agent, 同一工具和 callId 有唯一在途命令 (记录只消费一次);
  * 4. 命令是单条简单命令, 且 argv 前缀命中静态, 持久或本会话临时前缀之一.
  *
  * 前缀未命中且模型在参数里写了 `approved: true` 时返回 `rejected`, 不再弹人工.
@@ -62,12 +62,11 @@ export declare function decideApproval(input: ApprovalDecisionInput): ApprovalDe
 export interface ApprovalAnswererDeps {
     /** 插件配置. */
     readonly config: PluginConfig;
-    /** callId 到命令原文的记录表. */
+    /** 当前在途的工具调用. */
     readonly pending: PendingCommands;
     /** 会话级临时前缀表. */
     readonly temporary: TemporaryPrefixes;
-    /** settings 服务就绪后才有值, 未就绪时按没有持久前缀处理. */
-    readonly persistent: () => PersistentPrefixes | undefined;
+    readonly persistent: PersistentPrefixes;
     /** 会话级 night 开关表. */
     readonly night: NightStates;
     /** 只负责把本插件的自动拒绝原因传给同一次工具调用. */

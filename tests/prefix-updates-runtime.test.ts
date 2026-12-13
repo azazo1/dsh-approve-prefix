@@ -15,7 +15,6 @@ test('构建入口通过 Loader 接收本 fiber 的持久前缀提交, 保留 fi
   const sections = new Map<string, PromptSectionLike>()
   const routes: WebServerRouteLike[] = []
   ctx.provide('webServer', { register: (route: WebServerRouteLike) => { routes.push(route) } } as never)
-  ctx.provide('connection', { requestRejection: () => undefined } as never)
   ctx.provide('agents', { get: () => agent, list: () => [agent] } as never)
   class PromptSink extends Service {
     constructor(ctx: Context) { super(ctx, 'systemPrompt') }
@@ -64,6 +63,7 @@ test('构建入口通过 Loader 接收本 fiber 的持久前缀提交, 保留 fi
 
     const route = routes[0]!
     expect(routes).toHaveLength(1)
+    expect(route.auth).toBe('required')
     for (const state of [
       { entries: [{ tool: 'bash', prefix: 'flutter' }], night: true },
       { entries: [], night: false },
@@ -78,7 +78,7 @@ test('构建入口通过 Loader 接收本 fiber 的持久前缀提交, 保留 fi
       }, {
         writeHead(value) { status = value },
         end(value) { body = value ?? '' },
-      })
+      }, { principal: { kind: 'owner' } })
       expect(status).toBe(200)
       expect(JSON.parse(body)).toMatchObject(state)
       expect(updates).toHaveLength(count + 1)

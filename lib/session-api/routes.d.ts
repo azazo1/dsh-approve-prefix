@@ -1,9 +1,7 @@
 /**
  * 会话级管理面 (临时前缀表与 night 开关) 的认证 HTTP 路由.
  *
- * 路径挂在 `/api/plugins/dsh-approve-prefix/sessions/...`, 会抢在 connection 的 `/api`
- * 前缀之前命中, 所以认证由 handler 自己向 connection 要一次 `requestRejection`.
- * 认证服务缺席 fail-closed, 503, 不裸放行.
+ * WebServer 在分派前完成认证, 管理面只接受 owner 的请求.
  *
  * @module dsh-approve-prefix/session-api/routes
  */
@@ -50,7 +48,6 @@ export interface SessionPrefixRouteHost {
 export interface SessionPrefixRouteContext {
     effect<T>(callback: () => T): T;
     webServer: WebServerLike;
-    get(name: string): unknown;
 }
 /**
  * 注册会话级管理面路由.

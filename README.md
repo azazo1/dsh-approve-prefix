@@ -12,7 +12,7 @@
 - 写在 `tools/pre-execute` 上的规则插件只能决定工具调用本身的 allow/deny/ask, 而提权审批发生在工具体内部, 规则放行不等于同意提权.
 - 挂在 `approval/request` 上的模型审批插件能同意提权, 但靠模型分类, 不是确定性的前缀匹配.
 
-本插件把两件事接起来: 在 `tools/pre-execute` 记下命令原文, 再以 `{ prepend: true }` 插到审批瀑布最前面, 按 `callId` 取回命令做确定性判定.
+本插件在 `tools/pre-execute` 记下本地命令原文, 在审批瀑布最前面按 agent 身份, 工具名和 `callId` 取回唯一在途命令, 在 `tools/result` 按执行令牌清理. 同一身份并发重号时不自动放行.
 
 **它不从审批结果里学任何东西.** dsh 的审批接缝只有 `allowed-once` 一个放行结果, 没有 "允许一次" 与 "始终允许" 的区分, 插件看到的每次人工放行都长一样, 所以从结果里归纳前缀等于让一次 "允许一次" 变成长期自动放行. 放行前缀只来自静态配置, 配置页面与会话视图 tab 这三条显式路径.
 
@@ -22,7 +22,7 @@
 
 1. 审批请求来自 `tools` 中配置的工具 (默认 `bash` 和 `pwsh`).
 2. 请求是沙箱提权, 且目标档位在 `allowedEscalationModes` 内 (默认只允许 `danger-full-access`).
-3. 命令由 `tools/pre-execute` 记录过, 并能按 `callId` 取回 (每条记录只消费一次).
+3. 命令来自同一 agent 的同一工具调用, 尚未取消或结束 (每条记录只消费一次).
 4. 命令是恰好一条简单命令. `bash` 经 unbash 解析; `pwsh` / `powershell` 调本机 pwsh 做 `ParseInput` (找不到解释器就转人工). 没有管道, 链式, 调用运算符, 重定向, 也没有参数 / 命令替换这类展开.
 5. 去掉命令行前缀形式的环境变量赋值 (以及 `env` 包装) 后, argv 逐 token 命中某条放行前缀 (默认空表, 什么都不自动放行).
 
@@ -34,7 +34,7 @@
 
 第 1 条的例外也由夜间模式接管: 请求的工具名不在 `tools` 里时, 插件白天照旧转人工 (不参与前缀判定), 但夜里一律直接 `rejected`, 不弹卡片. 这类请求来自别的插件, 不是沙箱提权而是工具运行时的提问, 例如 dsh-plugin-chrome 在会话首次开窗前发出的那张同意卡 (它在 `tools/pre-execute` 返回 `{ kind: 'ask' }`, 由工具层转成一次审批请求), 以及 ptc / 插件管理器这类自己走提权的工具. 夜里它们能做的只有失败, 而不是把会话挂在 "等你批准" 上.
 
-插件会给 `tools` 配置里的工具 (默认 `bash` 和 `pwsh`) 补一个可选的布尔参数 `approved`, 这样模型才能在 schema 里看见并填写它. bash / pwsh 注册在 agent preset 平面, 全局 `tools.get('bash')` 拿不到那份活定义. dsh 0.2.1 及更早, 补丁打在 `system-prompt/assemble` 发给模型的 schema 副本上; 0.2.2-rc.1 起该装配对象不再带 `tools` (工具声明在瀑布之前就按活定义投影好了), 所以改为在 `agent/created` 与 `tools/change` 时改注册表里的活 parameters, 首轮装配前就生效. 注册表里没有的名字会跳过, 所以 macOS / Linux 上不会改到不存在的 `pwsh`, Windows 上不会改到不存在的 `bash`.
+插件在 DSH 捕获 `ToolStep` 前, 给全局与各 agent 的当前根注册表中可见的目标工具 (默认 `bash` 和 `pwsh`) 添加可选布尔参数 `approved`. 根注册表迟到, 工具替换和 agent 生命周期变化时自动同步. 不覆盖工具已有的同名字段, 定义不再可见或插件卸载时撤回自身添加的字段.
 
 有 `systemPrompt` 时, 插件再注册一段系统提示词, 放在提示词尾部. 每次组装都重写这段, 列出**当前**放行前缀 (静态对每个配置工具生效, 持久按工具, 临时只含当前会话), 并说明匹配条件与 `approved`: 它只是模型完成条件核对后的自检声明, 不是批准请求, 不会开启或关闭 night. 只有单条简单命令且 argv 从前缀开头才算命中; 自检声明为 true 但实际未命中时直接拒绝, 不确定时应省略该字段. 前缀表为空, 或这次组装没有会话身份时, 对应位置写 `none`, 不会把别的会话的临时前缀漏进去. 提示词只列出当前生效的前缀, 不用具体命令当匹配示例, 避免模型把例子当成已放行. Night mode 只在单独的会话状态段明确写明已开启时生效, 不从用户消息或文字 `night` 推断.
 
@@ -66,7 +66,7 @@
 | 来源 | 存哪 | 生效范围 | 怎么改 |
 |---|---|---|---|
 | 静态 `prefixes` | profile 的 `cordis.patch.yml` | 本机所有会话, 每次启动 | 改配置后重启 `dsh web` |
-| 持久前缀 | `settings.yaml` 的 `approve-prefix` 段 | 本机所有会话, 跨重启保留 | Settings 里的 **放行前缀** 配置页 |
+| 持久前缀 | 插件配置中的 `persistentPrefixes` | 本机所有会话, 跨重启保留 | Settings 里的 **放行前缀** 配置页 |
 | 临时前缀 | 进程内存 | 仅当前 GUI 会话 | 会话视图里的 **放行前缀** tab |
 
 前缀的 "程度" 由 token 数决定: `gh api` 放行所有以 `gh api` 开头的单命令, 写 `gh api graphql` 就只放行 graphql 子命令.
@@ -146,7 +146,7 @@ dsh plugin --profile web add azazo1/dsh-approve-prefix
 
 ### 引擎版本线
 
-要求 `@deepseek-ai/dsh-*` 不低于 `0.2.0-rc.1`, 且仍在 `0.2.x` 上 (声明了 dsh 依赖时 peerDependencies 与 devDependencies 都写作 `>=0.2.0-rc.1 <0.3.0`). 更早的引擎线装不上这个版本.
+要求 DSH `^0.3.0-rc.1`, 开发和测试使用 `0.3.0-rc.1`. WebServer 负责认证, 仅 owner 可读写会话前缀和 night 设置.
 
 web 与 desktop 两个 profile 跑的是同一套 Web 应用, 桌面端只是多起一个 Host 子进程并给 `<html>` 打上平台标记, 所以同一份包在两边通用, 不需要分别构建.
 
