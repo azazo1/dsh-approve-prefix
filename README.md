@@ -146,7 +146,7 @@ dsh plugin --profile web add azazo1/dsh-approve-prefix
 
 ### 引擎版本线
 
-要求 DSH `^0.3.0-rc.1`, 开发和测试使用 `0.3.0-rc.1`. WebServer 负责认证, 仅 owner 可读写会话前缀和 night 设置.
+要求 DSH `^0.4.0-rc.1`, 开发和测试使用 `0.4.0-rc.1`. WebServer 负责认证, 仅 owner 可读写会话前缀和 night 设置.
 
 web 与 desktop 两个 profile 跑的是同一套 Web 应用, 桌面端只是多起一个 Host 子进程并给 `<html>` 打上平台标记, 所以同一份包在两边通用, 不需要分别构建.
 
